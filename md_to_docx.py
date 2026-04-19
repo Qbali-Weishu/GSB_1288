@@ -122,10 +122,10 @@ class NumberingManager:
     def _get_next_num_id(self):
         """获取下一个可用的numId"""
         max_id = 0
-        if hasattr(self.numbering_part._element, 'num_lst'):
-            for num in self.numbering_part._element.num_lst:
-                if num.numId > max_id:
-                    max_id = num.numId
+        for num in self.numbering_part._element.findall(qn('w:num')):
+            nid = int(num.get(qn('w:numId')))
+            if nid > max_id:
+                max_id = nid
         return max_id + 1
     
     def _create_abstract_num(self, levels_config, font_name=None, font_size=None):
@@ -327,16 +327,6 @@ class NumberingManager:
             numId = OxmlElement('w:numId')
             numPr.append(numId)
         numId.set(qn('w:val'), str(num_id))
-        
-        indent, hanging = self.get_list_indent_for_level(list_type, level)
-        
-        ind = pPr.find(qn('w:ind'))
-        if ind is None:
-            ind = OxmlElement('w:ind')
-            pPr.append(ind)
-        
-        ind.set(qn('w:left'), str(int(Cm(indent).twips)))
-        ind.set(qn('w:hanging'), str(int(Cm(hanging).twips)))
     
     def apply_heading_numbering(self, paragraph, level):
         """应用标题编号到段落"""
@@ -488,7 +478,6 @@ class StyleConfig:
                 'font_size': 12,
                 'bold': False,
                 'alignment': 'center',
-                'cell_margin': 0.1,
                 'header_bold': True,
                 'header_alignment': 'center'
             }
@@ -671,8 +660,6 @@ class DocxGenerator:
         self.doc = Document()
         self._setup_page()
         self.numbering_manager = NumberingManager(self.doc, self.config)
-        
-        self.heading_counters = {}
     
     def _setup_page(self):
         """设置页面布局"""
@@ -702,15 +689,6 @@ class DocxGenerator:
         paragraph.style = f'Heading {level}'
         
         if heading_config.get('numbering', False):
-            if level not in self.heading_counters:
-                self.heading_counters[level] = 1
-            else:
-                self.heading_counters[level] += 1
-            
-            for l in range(level + 1, 10):
-                if l in self.heading_counters:
-                    self.heading_counters[l] = 0
-            
             self.numbering_manager.apply_heading_numbering(paragraph, level)
         
         run = paragraph.add_run(text)

@@ -116,6 +116,5 @@ table:
   font_size: 12
   bold: false
   alignment: "center"      # 表格整体对齐
-  cell_margin: 0.1         # 单元格边距
   header_bold: true        # 表头是否加粗
   header_alignment: "center"  # 表头对齐

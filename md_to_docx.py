@@ -3,6 +3,7 @@
 """
 Markdown 转 Word 文档转换工具
 支持企业公文排版规范，从外部配置文件读取样式
+实现真正的Word多级列表编号和标题自动编号
 """
 
 import argparse
@@ -21,8 +22,300 @@ from docx.enum.text import (
 from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.oxml.ns import qn, nsmap
-from docx.oxml import OxmlElement
+from docx.oxml import OxmlElement, parse_xml
+from docx.oxml.numbering import CT_Numbering
 import yaml
+
+
+class StyleUtils:
+    """样式工具类 - 抽取公共函数"""
+    
+    @staticmethod
+    def set_run_font(run, font_name, font_size=None, bold=None):
+        """设置run的字体样式（包括中文字体）"""
+        if font_name:
+            run.font.name = font_name
+            run._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
+        
+        if font_size is not None:
+            run.font.size = Pt(font_size)
+        
+        if bold is not None:
+            run.font.bold = bold
+    
+    @staticmethod
+    def set_paragraph_format(paragraph, style_config):
+        """设置段落格式"""
+        alignment_map = {
+            'left': WD_ALIGN_PARAGRAPH.LEFT,
+            'center': WD_ALIGN_PARAGRAPH.CENTER,
+            'right': WD_ALIGN_PARAGRAPH.RIGHT,
+            'justify': WD_ALIGN_PARAGRAPH.JUSTIFY
+        }
+        
+        if 'alignment' in style_config:
+            paragraph.alignment = alignment_map.get(
+                style_config['alignment'], WD_ALIGN_PARAGRAPH.LEFT
+            )
+        
+        if 'space_before' in style_config:
+            paragraph.paragraph_format.space_before = Pt(style_config['space_before'])
+        
+        if 'space_after' in style_config:
+            paragraph.paragraph_format.space_after = Pt(style_config['space_after'])
+        
+        if 'line_spacing' in style_config:
+            ls = style_config['line_spacing']
+            paragraph.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
+            paragraph.paragraph_format.line_spacing = ls
+        
+        if 'first_line_indent' in style_config:
+            indent_value = style_config['first_line_indent']
+            indent_unit = style_config.get('first_line_indent_unit', 'character')
+            
+            if indent_unit == 'character':
+                font_size = style_config.get('font_size', 14)
+                paragraph.paragraph_format.first_line_indent = Pt(indent_value * font_size)
+            else:
+                paragraph.paragraph_format.first_line_indent = Cm(indent_value)
+        
+        if 'left_indent' in style_config:
+            paragraph.paragraph_format.left_indent = Cm(style_config['left_indent'])
+        
+        if 'hanging_indent' in style_config:
+            paragraph.paragraph_format.first_line_indent = -Cm(style_config['hanging_indent'])
+            if 'left_indent' not in style_config:
+                paragraph.paragraph_format.left_indent = Cm(style_config['hanging_indent'])
+
+
+class NumberingManager:
+    """Word编号管理器 - 实现真正的多级列表编号"""
+    
+    def __init__(self, doc):
+        self.doc = doc
+        self.numbering_part = None
+        self._init_numbering_part()
+        
+        self.ordered_num_id = None
+        self.bullet_num_id = None
+        self.heading_num_id = None
+        
+        self._create_ordered_numbering()
+        self._create_bullet_numbering()
+        self._create_heading_numbering()
+    
+    def _init_numbering_part(self):
+        """初始化编号部件"""
+        try:
+            self.numbering_part = self.doc.part.numbering_part
+            if not hasattr(self.numbering_part, '_element') or self.numbering_part._element is None:
+                self.numbering_part._element = CT_Numbering.new()
+        except:
+            from docx.opc.constants import RELATIONSHIP_TYPE as RT
+            from docx.opc.part import PartFactory
+            
+            partname = '/word/numbering.xml'
+            content_type = 'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml'
+            element = CT_Numbering.new()
+            
+            numbering_part = PartFactory(
+                partname, content_type, element, self.doc.part.package
+            )
+            self.doc.part.relate_to(numbering_part, RT.NUMBERING)
+            self.numbering_part = numbering_part
+    
+    def _get_next_num_id(self):
+        """获取下一个可用的numId"""
+        max_id = 0
+        if hasattr(self.numbering_part._element, 'num_lst'):
+            for num in self.numbering_part._element.num_lst:
+                if num.numId > max_id:
+                    max_id = num.numId
+        return max_id + 1
+    
+    def _create_abstract_num(self, levels_config):
+        """创建抽象编号定义"""
+        abstractNumId = self._get_next_abstract_num_id()
+        
+        abstract_num_xml = f'''
+<w:abstractNum xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:abstractNumId="{abstractNumId}">
+'''
+        
+        for level, config in enumerate(levels_config):
+            num_fmt = config.get('numFmt', 'decimal')
+            lvl_text = config.get('lvlText', f'%{level + 1}.')
+            lvl_jc = config.get('lvlJc', 'left')
+            start = config.get('start', 1)
+            indent = config.get('indent', 0.74 * (level + 1))
+            hanging = config.get('hanging', 0.74)
+            
+            if num_fmt == 'bullet':
+                lvl_text = '●'
+            
+            level_xml = f'''
+  <w:lvl w:ilvl="{level}">
+    <w:start w:val="{start}"/>
+    <w:numFmt w:val="{num_fmt}"/>
+    <w:lvlText w:val="{lvl_text}"/>
+    <w:lvlJc w:val="{lvl_jc}"/>
+    <w:pPr>
+      <w:ind w:left="{int(Cm(indent).twips)}" w:hanging="{int(Cm(hanging).twips)}"/>
+    </w:pPr>
+  </w:lvl>
+'''
+            abstract_num_xml += level_xml
+        
+        abstract_num_xml += '</w:abstractNum>'
+        
+        abstract_num = parse_xml(abstract_num_xml)
+        self.numbering_part._element.insert(0, abstract_num)
+        
+        return abstractNumId
+    
+    def _get_next_abstract_num_id(self):
+        """获取下一个可用的abstractNumId"""
+        max_id = 0
+        for abstractNum in self.numbering_part._element.findall(qn('w:abstractNum')):
+            aid = int(abstractNum.get(qn('w:abstractNumId')))
+            if aid > max_id:
+                max_id = aid
+        return max_id + 1
+    
+    def _create_num(self, abstractNumId):
+        """创建编号实例"""
+        numId = self._get_next_num_id()
+        
+        num_xml = f'''
+<w:num xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:numId="{numId}">
+  <w:abstractNumId w:val="{abstractNumId}"/>
+</w:num>
+'''
+        num = parse_xml(num_xml)
+        self.numbering_part._element.append(num)
+        
+        return numId
+    
+    def _create_ordered_numbering(self):
+        """创建有序列表多级编号"""
+        levels = [
+            {'numFmt': 'decimal', 'lvlText': '%1.', 'indent': 0.74, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '%1.%2.', 'indent': 1.48, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '%1.%2.%3.', 'indent': 2.22, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '%1.%2.%3.%4.', 'indent': 2.96, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '(%5)', 'indent': 3.7, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '(%6)', 'indent': 4.44, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '%7.', 'indent': 5.18, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '%8.', 'indent': 5.92, 'hanging': 0.74},
+            {'numFmt': 'decimal', 'lvlText': '%9.', 'indent': 6.66, 'hanging': 0.74},
+        ]
+        
+        abstractNumId = self._create_abstract_num(levels)
+        self.ordered_num_id = self._create_num(abstractNumId)
+    
+    def _create_bullet_numbering(self):
+        """创建无序列表多级编号"""
+        levels = [
+            {'numFmt': 'bullet', 'lvlText': '●', 'indent': 0.74, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '○', 'indent': 1.48, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '■', 'indent': 2.22, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '□', 'indent': 2.96, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '◆', 'indent': 3.7, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '◇', 'indent': 4.44, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '●', 'indent': 5.18, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '○', 'indent': 5.92, 'hanging': 0.74},
+            {'numFmt': 'bullet', 'lvlText': '■', 'indent': 6.66, 'hanging': 0.74},
+        ]
+        
+        abstractNumId = self._create_abstract_num(levels)
+        self.bullet_num_id = self._create_num(abstractNumId)
+    
+    def _create_heading_numbering(self):
+        """创建标题自动编号"""
+        levels = [
+            {'numFmt': 'decimal', 'lvlText': '第%1章', 'indent': 0, 'hanging': 0},
+            {'numFmt': 'decimal', 'lvlText': '%1.%2', 'indent': 0, 'hanging': 0},
+            {'numFmt': 'decimal', 'lvlText': '%1.%2.%3', 'indent': 0, 'hanging': 0},
+            {'numFmt': 'decimal', 'lvlText': '(%4)', 'indent': 0, 'hanging': 0},
+            {'numFmt': 'decimal', 'lvlText': '%5', 'indent': 0, 'hanging': 0},
+        ]
+        
+        abstractNumId = self._create_abstract_num(levels)
+        self.heading_num_id = self._create_num(abstractNumId)
+    
+    def apply_list_numbering(self, paragraph, list_type, level):
+        """应用列表编号到段落"""
+        if list_type == 'ordered':
+            num_id = self.ordered_num_id
+        else:
+            num_id = self.bullet_num_id
+        
+        pPr = paragraph._element.pPr
+        if pPr is None:
+            pPr = OxmlElement('w:pPr')
+            paragraph._element.insert(0, pPr)
+        
+        numPr = pPr.find(qn('w:numPr'))
+        if numPr is None:
+            numPr = OxmlElement('w:numPr')
+            pPr.append(numPr)
+        
+        ilvl = numPr.find(qn('w:ilvl'))
+        if ilvl is None:
+            ilvl = OxmlElement('w:ilvl')
+            numPr.append(ilvl)
+        ilvl.set(qn('w:val'), str(level))
+        
+        numId = numPr.find(qn('w:numId'))
+        if numId is None:
+            numId = OxmlElement('w:numId')
+            numPr.append(numId)
+        numId.set(qn('w:val'), str(num_id))
+        
+        # 同时设置段落缩进（与numbering定义一致）
+        indents = {
+            0: 0.74,
+            1: 1.48,
+            2: 2.22,
+            3: 2.96,
+            4: 3.70,
+        }
+        indent = indents.get(level, 0.74 + level * 0.74)
+        hanging = 0.74
+        
+        ind = pPr.find(qn('w:ind'))
+        if ind is None:
+            ind = OxmlElement('w:ind')
+            pPr.append(ind)
+        
+        ind.set(qn('w:left'), str(int(Cm(indent).twips)))
+        ind.set(qn('w:hanging'), str(int(Cm(hanging).twips)))
+    
+    def apply_heading_numbering(self, paragraph, level):
+        """应用标题编号到段落"""
+        if self.heading_num_id is None:
+            return
+        
+        pPr = paragraph._element.pPr
+        if pPr is None:
+            pPr = OxmlElement('w:pPr')
+            paragraph._element.insert(0, pPr)
+        
+        numPr = pPr.find(qn('w:numPr'))
+        if numPr is None:
+            numPr = OxmlElement('w:numPr')
+            pPr.append(numPr)
+        
+        ilvl = numPr.find(qn('w:ilvl'))
+        if ilvl is None:
+            ilvl = OxmlElement('w:ilvl')
+            numPr.append(ilvl)
+        ilvl.set(qn('w:val'), str(level - 1))
+        
+        numId = numPr.find(qn('w:numId'))
+        if numId is None:
+            numId = OxmlElement('w:numId')
+            numPr.append(numId)
+        numId.set(qn('w:val'), str(self.heading_num_id))
 
 
 class StyleConfig:
@@ -91,13 +384,25 @@ class StyleConfig:
                     'space_after': 12,
                     'line_spacing': 1.5,
                     'first_line_indent': 0
+                },
+                'heading_4': {
+                    'font': '仿宋_GB2312',
+                    'font_size': 14,
+                    'bold': True,
+                    'numbering': True,
+                    'numbering_format': 'decimal',
+                    'alignment': 'left',
+                    'space_before': 12,
+                    'space_after': 12,
+                    'line_spacing': 1.5,
+                    'first_line_indent': 0
                 }
             },
             'body': {
                 'font': '仿宋_GB2312',
                 'font_size': 14,
                 'bold': False,
-                'alignment': 'left',
+                'alignment': 'justify',
                 'space_before': 0,
                 'space_after': 0,
                 'line_spacing': 1.5,
@@ -186,13 +491,9 @@ class MarkdownParser:
         elements = []
         i = 0
         
-        # 跟踪列表状态
-        list_stack = []
-        
         while i < len(lines):
             line = lines[i]
             
-            # 标题
             if line.startswith('#'):
                 level = len(line) - len(line.lstrip('#'))
                 text = line.lstrip('#').strip()
@@ -204,31 +505,25 @@ class MarkdownParser:
                 i += 1
                 continue
             
-            # 检查是否是列表项
-            ordered_match = re.match(r'^(\d+)\.\s+(.*)', line)
-            bullet_match = re.match(r'^([\*\-\+])\s+(.*)', line)
+            ordered_match = re.match(r'^(\d+)\.\s+(.*)', line.lstrip())
+            bullet_match = re.match(r'^([\*\-\+])\s+(.*)', line.lstrip())
             
             if ordered_match or bullet_match:
                 list_type = 'ordered' if ordered_match else 'bullet'
                 level = self._get_list_level(line)
-                
-                # 处理列表内容
                 content = (ordered_match.group(2) if ordered_match else bullet_match.group(2)).strip()
                 
-                # 收集后续行（如果是多行列表项）
                 while i + 1 < len(lines):
                     next_line = lines[i + 1]
-                    next_level = self._get_list_level(next_line)
+                    next_stripped = next_line.lstrip()
                     
-                    # 检查是否是同一级或更深的列表项
-                    if re.match(r'^(\d+\.\s+|[\*\-\+]\s+)', next_line.strip()):
+                    if re.match(r'^(\d+\.\s+|[\*\-\+]\s+)', next_stripped):
                         break
                     
-                    # 检查是否是空行
                     if next_line.strip() == '':
                         break
                     
-                    # 检查缩进是否足够
+                    next_level = self._get_list_level(next_line)
                     if next_level >= level:
                         content += ' ' + next_line.strip()
                         i += 1
@@ -244,19 +539,12 @@ class MarkdownParser:
                 i += 1
                 continue
             
-            # 检查表格
             if self._is_table_separator(line):
-                # 找到表格起始位置（表头行在分隔行之前）
-                table_start = i - 1
-                
-                # 收集表格行：从表头行开始到表格结束
                 table_rows = []
                 
-                # 先添加表头行（分隔行之前的一行）
-                if table_start >= 0 and '|' in lines[table_start]:
-                    table_rows.append(lines[table_start])
+                if i - 1 >= 0 and '|' in lines[i - 1]:
+                    table_rows.append(lines[i - 1])
                 
-                # 然后添加从当前行（分隔行）开始的所有表格行
                 current_i = i
                 while current_i < len(lines) and (
                     lines[current_i].strip() == '' or 
@@ -267,7 +555,6 @@ class MarkdownParser:
                         table_rows.append(lines[current_i])
                     current_i += 1
                 
-                # 更新 i 到表格结束位置
                 i = current_i
                 
                 if table_rows:
@@ -277,9 +564,7 @@ class MarkdownParser:
                     })
                 continue
             
-            # 普通段落
             if line.strip():
-                # 收集连续的文本行
                 paragraph_text = line.strip()
                 while i + 1 < len(lines):
                     next_line = lines[i + 1]
@@ -305,14 +590,13 @@ class MarkdownParser:
         """计算列表项的缩进级别"""
         stripped = line.lstrip()
         indent = len(line) - len(stripped)
-        return indent // 4  # 假设4个空格为一级
+        return indent // 4
     
     def _is_table_separator(self, line):
         """检查是否是表格分隔行"""
         stripped = line.strip()
         if not stripped:
             return False
-        # 检查是否只包含 |、- 和可能的冒号
         return all(c in '|:- ' for c in stripped) and '-' in stripped
 
 
@@ -323,12 +607,9 @@ class DocxGenerator:
         self.config = style_config
         self.doc = Document()
         self._setup_page()
-        self._create_custom_styles()
-        self._setup_numbering()
+        self.numbering_manager = NumberingManager(self.doc)
         
-        # 跟踪当前列表编号
-        self.ordered_list_counters = {}
-        self.bullet_list_counters = {}
+        self.heading_counters = {}
     
     def _setup_page(self):
         """设置页面布局"""
@@ -348,105 +629,36 @@ class DocxGenerator:
             if 'page_height' in page_config:
                 section.page_height = Cm(page_config['page_height'])
     
-    def _create_custom_styles(self):
-        """创建自定义样式"""
-        # 这里可以创建更多自定义样式
-        pass
-    
-    def _setup_numbering(self):
-        """设置编号样式"""
-        # 创建自定义编号样式用于标题
-        pass
-    
-    def _apply_paragraph_style(self, paragraph, style_config):
-        """应用段落样式"""
-        # 字体设置
-        for run in paragraph.runs:
-            if 'font' in style_config:
-                run.font.name = style_config['font']
-                # 对于中文字体需要额外设置
-                run._element.rPr.rFonts.set(qn('w:eastAsia'), style_config['font'])
-            if 'font_size' in style_config:
-                run.font.size = Pt(style_config['font_size'])
-            if 'bold' in style_config:
-                run.font.bold = style_config['bold']
-        
-        # 段落对齐
-        alignment_map = {
-            'left': WD_ALIGN_PARAGRAPH.LEFT,
-            'center': WD_ALIGN_PARAGRAPH.CENTER,
-            'right': WD_ALIGN_PARAGRAPH.RIGHT,
-            'justify': WD_ALIGN_PARAGRAPH.JUSTIFY
-        }
-        if 'alignment' in style_config:
-            paragraph.alignment = alignment_map.get(
-                style_config['alignment'], WD_ALIGN_PARAGRAPH.LEFT
-            )
-        
-        # 段落间距
-        if 'space_before' in style_config:
-            paragraph.paragraph_format.space_before = Pt(style_config['space_before'])
-        if 'space_after' in style_config:
-            paragraph.paragraph_format.space_after = Pt(style_config['space_after'])
-        
-        # 行距
-        if 'line_spacing' in style_config:
-            ls = style_config['line_spacing']
-            # 设置行间距规则为多倍行距
-            paragraph.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
-            # 设置行间距值
-            paragraph.paragraph_format.line_spacing = ls
-        
-        # 首行缩进
-        if 'first_line_indent' in style_config:
-            indent_value = style_config['first_line_indent']
-            indent_unit = style_config.get('first_line_indent_unit', 'character')
-            
-            if indent_unit == 'character':
-                # 按字符数计算缩进（假设每个字符宽度约为0.35厘米）
-                font_size = style_config.get('font_size', 14)
-                # 使用 Word 的字符单位
-                paragraph.paragraph_format.first_line_indent = Pt(indent_value * font_size)
-            else:
-                paragraph.paragraph_format.first_line_indent = Cm(indent_value)
-        
-        # 左缩进
-        if 'left_indent' in style_config:
-            paragraph.paragraph_format.left_indent = Cm(style_config['left_indent'])
-        
-        # 悬挂缩进
-        if 'hanging_indent' in style_config:
-            paragraph.paragraph_format.first_line_indent = -Cm(style_config['hanging_indent'])
-            # 确保左缩进足够大
-            if 'left_indent' not in style_config:
-                paragraph.paragraph_format.left_indent = Cm(style_config['hanging_indent'])
-    
     def add_heading(self, text, level=1):
-        """添加标题"""
+        """添加标题 - 支持自动编号"""
         heading_config = self.config.get('headings', f'heading_{level}', default={})
         if not heading_config:
-            # 使用默认正文样式
             heading_config = self.config.get('body', default={})
-        
-        # 处理编号
-        if heading_config.get('numbering', False):
-            # 生成编号前缀
-            number_format = heading_config.get('numbering_format', 'decimal')
-            # 简单的编号实现
-            pass
         
         paragraph = self.doc.add_paragraph()
         paragraph.style = f'Heading {level}'
         
-        run = paragraph.add_run(text)
-        # 清除现有样式，应用自定义样式
-        for run in paragraph.runs:
-            run.font.name = heading_config.get('font', '黑体')
-            run._element.rPr.rFonts.set(qn('w:eastAsia'), heading_config.get('font', '黑体'))
-            run.font.size = Pt(heading_config.get('font_size', 16))
-            run.font.bold = heading_config.get('bold', True)
+        if heading_config.get('numbering', False):
+            if level not in self.heading_counters:
+                self.heading_counters[level] = 1
+            else:
+                self.heading_counters[level] += 1
+            
+            for l in range(level + 1, 10):
+                if l in self.heading_counters:
+                    self.heading_counters[l] = 0
+            
+            self.numbering_manager.apply_heading_numbering(paragraph, level)
         
-        self._apply_paragraph_style(paragraph, heading_config)
+        run = paragraph.add_run(text)
+        
+        font_name = heading_config.get('font', '黑体')
+        font_size = heading_config.get('font_size', 16)
+        bold = heading_config.get('bold', True)
+        
+        StyleUtils.set_run_font(run, font_name, font_size, bold)
+        
+        StyleUtils.set_paragraph_format(paragraph, heading_config)
         
         return paragraph
     
@@ -457,58 +669,46 @@ class DocxGenerator:
         paragraph = self.doc.add_paragraph()
         run = paragraph.add_run(text)
         
-        # 应用字体样式
-        run.font.name = body_config.get('font', '仿宋_GB2312')
-        run._element.rPr.rFonts.set(qn('w:eastAsia'), body_config.get('font', '仿宋_GB2312'))
-        run.font.size = Pt(body_config.get('font_size', 14))
-        run.font.bold = body_config.get('bold', False)
+        font_name = body_config.get('font', '仿宋_GB2312')
+        font_size = body_config.get('font_size', 14)
+        bold = body_config.get('bold', False)
         
-        self._apply_paragraph_style(paragraph, body_config)
+        StyleUtils.set_run_font(run, font_name, font_size, bold)
+        
+        StyleUtils.set_paragraph_format(paragraph, body_config)
         
         return paragraph
     
     def add_list_item(self, text, list_type='bullet', level=0):
-        """添加列表项"""
+        """添加列表项 - 使用真正的Word多级列表编号"""
         list_config = self.config.get('lists', list_type, default={})
         
         paragraph = self.doc.add_paragraph()
         
-        # 添加列表符号或编号
-        if list_type == 'bullet':
-            # 项目符号
-            bullet_char = '●'
-            run = paragraph.add_run(f'{bullet_char} ')
-        else:
-            # 有序列表编号
-            if level not in self.ordered_list_counters:
-                self.ordered_list_counters[level] = 1
-            else:
-                self.ordered_list_counters[level] += 1
-            
-            number = self.ordered_list_counters[level]
-            run = paragraph.add_run(f'{number}. ')
+        self.numbering_manager.apply_list_numbering(paragraph, list_type, level)
         
-        # 应用列表项样式
-        run.font.name = list_config.get('font', '仿宋_GB2312')
-        run._element.rPr.rFonts.set(qn('w:eastAsia'), list_config.get('font', '仿宋_GB2312'))
-        run.font.size = Pt(list_config.get('font_size', 14))
-        run.font.bold = list_config.get('bold', False)
+        run = paragraph.add_run(text)
         
-        # 添加文本内容
-        text_run = paragraph.add_run(text)
-        text_run.font.name = list_config.get('font', '仿宋_GB2312')
-        text_run._element.rPr.rFonts.set(qn('w:eastAsia'), list_config.get('font', '仿宋_GB2312'))
-        text_run.font.size = Pt(list_config.get('font_size', 14))
-        text_run.font.bold = list_config.get('bold', False)
+        font_name = list_config.get('font', '仿宋_GB2312')
+        font_size = list_config.get('font_size', 14)
+        bold = list_config.get('bold', False)
         
-        # 应用段落样式，根据级别调整缩进
+        StyleUtils.set_run_font(run, font_name, font_size, bold)
+        
+        indents = {
+            0: 0.74,
+            1: 1.48,
+            2: 2.22,
+            3: 2.96,
+            4: 3.70,
+        }
+        correct_indent = indents.get(level, 0.74 + level * 0.74)
+        
         modified_config = list_config.copy()
-        # 每增加一级缩进，增加额外的缩进量
-        base_left_indent = list_config.get('left_indent', 1.27)
-        additional_indent = level * 0.74  # 每级增加0.74厘米
-        modified_config['left_indent'] = base_left_indent + additional_indent
+        modified_config['left_indent'] = correct_indent
+        modified_config['hanging_indent'] = 0.74
         
-        self._apply_paragraph_style(paragraph, modified_config)
+        StyleUtils.set_paragraph_format(paragraph, modified_config)
         
         return paragraph
     
@@ -516,24 +716,19 @@ class DocxGenerator:
         """添加表格"""
         table_config = self.config.get('table', default={})
         
-        # 解析表格行
         parsed_rows = []
         for row in rows:
-            # 分割单元格，处理首尾的 |
             cells = [cell.strip() for cell in row.strip().strip('|').split('|')]
             parsed_rows.append(cells)
         
         if not parsed_rows:
             return None
         
-        # 创建表格
         num_cols = len(parsed_rows[0])
-        num_rows = len([r for r in parsed_rows if not all(c == '' and '-' in c for c in r)])
         
         table = self.doc.add_table(rows=0, cols=num_cols)
         table.style = 'Table Grid'
         
-        # 设置表格对齐
         alignment_map = {
             'left': WD_TABLE_ALIGNMENT.LEFT,
             'center': WD_TABLE_ALIGNMENT.CENTER,
@@ -543,10 +738,8 @@ class DocxGenerator:
             table_config.get('alignment', 'center'), WD_TABLE_ALIGNMENT.CENTER
         )
         
-        # 添加行
         is_header = True
         for row_data in parsed_rows:
-            # 跳过分隔行
             if all('-' in cell or cell == '' for cell in row_data):
                 is_header = False
                 continue
@@ -556,27 +749,21 @@ class DocxGenerator:
             for i, cell_text in enumerate(row_data):
                 if i < len(row_cells):
                     cell = row_cells[i]
-                    # 清除默认段落和现有内容
+                    
                     if cell.paragraphs:
                         p = cell.paragraphs[0]
-                        # 清除所有现有 runs
                         p.clear()
                     else:
                         p = cell.add_paragraph()
                     
                     run = p.add_run(cell_text)
                     
-                    # 应用字体样式
                     font_name = table_config.get('font', '仿宋_GB2312')
                     font_size = table_config.get('font_size', 12)
                     bold = table_config.get('header_bold', True) if is_header else table_config.get('bold', False)
                     
-                    run.font.name = font_name
-                    run._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
-                    run.font.size = Pt(font_size)
-                    run.font.bold = bold
+                    StyleUtils.set_run_font(run, font_name, font_size, bold)
                     
-                    # 单元格对齐
                     cell_alignment = table_config.get('header_alignment', 'center') if is_header else table_config.get('alignment', 'center')
                     p.alignment = alignment_map.get(cell_alignment, WD_ALIGN_PARAGRAPH.CENTER)
         
@@ -597,10 +784,8 @@ class MdToDocxConverter:
     
     def convert(self, md_text, output_path):
         """转换 Markdown 到 Word"""
-        # 解析 Markdown
         elements = self.parser.parse(md_text)
         
-        # 生成文档
         for element in elements:
             if element['type'] == 'heading':
                 self.generator.add_heading(element['text'], element['level'])
@@ -615,7 +800,6 @@ class MdToDocxConverter:
             elif element['type'] == 'table':
                 self.generator.add_table(element['rows'])
         
-        # 保存文档
         self.generator.save(output_path)
         print(f"文档已保存到: {output_path}")
 
@@ -639,12 +823,10 @@ def main():
     
     args = parser.parse_args()
     
-    # 检查输入文件
     if not os.path.exists(args.input):
         print(f"错误: 输入文件不存在: {args.input}")
         return 1
     
-    # 读取 Markdown 文件
     try:
         with open(args.input, 'r', encoding='utf-8') as f:
             md_text = f.read()
@@ -652,7 +834,6 @@ def main():
         print(f"错误: 读取输入文件时出错: {e}")
         return 1
     
-    # 创建转换器并执行转换
     try:
         converter = MdToDocxConverter(args.config)
         converter.convert(md_text, args.output)

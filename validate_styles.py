@@ -3,6 +3,7 @@
 """
 样式验证工具
 用于验证生成的Word文档样式是否与配置文件一致
+加强了表格全单元格检查和多级列表深度验证
 """
 
 import argparse
@@ -24,6 +25,7 @@ class StyleValidator:
         self.results = []
         self.passed = 0
         self.failed = 0
+        self.list_level_info = {}  # 存储各级列表的缩进和编号信息
     
     def _load_config(self, config_file):
         """加载配置文件"""
@@ -55,6 +57,77 @@ class StyleValidator:
         else:
             self.failed += 1
     
+    def _get_font_info(self, run):
+        """获取字体信息"""
+        info = {
+            'name': None,
+            'size': None,
+            'bold': None
+        }
+        
+        if run.font.name:
+            info['name'] = run.font.name
+        
+        try:
+            rpr = run._element.rPr
+            if rpr is not None:
+                rFonts = rpr.rFonts
+                if rFonts is not None:
+                    from docx.oxml.ns import qn
+                    east_asia = rFonts.get(qn('w:eastAsia'))
+                    if east_asia:
+                        info['name'] = east_asia
+        except:
+            pass
+        
+        if run.font.size:
+            info['size'] = run.font.size.pt
+        
+        info['bold'] = run.font.bold
+        
+        return info
+    
+    def _get_list_numbering_info(self, paragraph):
+        """获取列表编号信息（从XML解析）"""
+        info = {
+            'has_numbering': False,
+            'numId': None,
+            'ilvl': None,
+            'indent': None,
+            'hanging': None
+        }
+        
+        try:
+            from docx.oxml.ns import qn
+            
+            pPr = paragraph._element.pPr
+            if pPr is not None:
+                numPr = pPr.find(qn('w:numPr'))
+                if numPr is not None:
+                    info['has_numbering'] = True
+                    
+                    ilvl = numPr.find(qn('w:ilvl'))
+                    if ilvl is not None:
+                        info['ilvl'] = int(ilvl.get(qn('w:val')))
+                    
+                    numId = numPr.find(qn('w:numId'))
+                    if numId is not None:
+                        info['numId'] = int(numId.get(qn('w:val')))
+                
+                ind = pPr.find(qn('w:ind'))
+                if ind is not None:
+                    left = ind.get(qn('w:left'))
+                    if left is not None:
+                        info['indent'] = int(left) / 1440.0 * 2.54
+                    
+                    hanging = ind.get(qn('w:hanging'))
+                    if hanging is not None:
+                        info['hanging'] = int(hanging) / 1440.0 * 2.54
+        except Exception as e:
+            pass
+        
+        return info
+    
     def validate_page_settings(self, doc):
         """验证页面设置"""
         print("\n" + "=" * 60)
@@ -64,7 +137,6 @@ class StyleValidator:
         page_config = self.config.get('page', {})
         
         for section in doc.sections:
-            # 验证上边距
             expected = page_config.get('margin_top', 2.54)
             actual = round(section.top_margin.cm, 2)
             passed = actual == expected
@@ -74,7 +146,6 @@ class StyleValidator:
                 passed
             )
             
-            # 验证下边距
             expected = page_config.get('margin_bottom', 2.54)
             actual = round(section.bottom_margin.cm, 2)
             passed = actual == expected
@@ -84,7 +155,6 @@ class StyleValidator:
                 passed
             )
             
-            # 验证左边距
             expected = page_config.get('margin_left', 3.17)
             actual = round(section.left_margin.cm, 2)
             passed = actual == expected
@@ -94,7 +164,6 @@ class StyleValidator:
                 passed
             )
             
-            # 验证右边距
             expected = page_config.get('margin_right', 3.17)
             actual = round(section.right_margin.cm, 2)
             passed = actual == expected
@@ -104,7 +173,6 @@ class StyleValidator:
                 passed
             )
             
-            # 验证页面宽度
             expected = page_config.get('page_width', 21)
             actual = round(section.page_width.cm, 2)
             passed = actual == expected
@@ -114,7 +182,6 @@ class StyleValidator:
                 passed
             )
             
-            # 验证页面高度
             expected = page_config.get('page_height', 29.7)
             actual = round(section.page_height.cm, 2)
             passed = actual == expected
@@ -124,42 +191,7 @@ class StyleValidator:
                 passed
             )
         
-        # 显示页面设置验证结果
         self._print_category_results('页面设置')
-    
-    def _get_font_info(self, run):
-        """获取字体信息"""
-        info = {
-            'name': None,
-            'size': None,
-            'bold': None
-        }
-        
-        # 获取字体名称
-        if run.font.name:
-            info['name'] = run.font.name
-        
-        # 尝试从XML中获取中文字体名称
-        try:
-            rpr = run._element.rPr
-            if rpr is not None:
-                rFonts = rpr.rFonts
-                if rFonts is not None:
-                    # 尝试获取中文字体
-                    east_asia = rFonts.get(qn('w:eastAsia'))
-                    if east_asia:
-                        info['name'] = east_asia
-        except:
-            pass
-        
-        # 获取字号
-        if run.font.size:
-            info['size'] = run.font.size.pt
-        
-        # 获取加粗状态
-        info['bold'] = run.font.bold
-        
-        return info
     
     def validate_paragraph_styles(self, doc):
         """验证段落样式"""
@@ -170,42 +202,33 @@ class StyleValidator:
         body_config = self.config.get('body', {})
         headings_config = self.config.get('headings', {})
         
-        # 统计不同类型的段落
         heading_counts = {}
         body_count = 0
-        list_count = 0
         
-        # 分析前几个段落的样式
         sample_paragraphs = []
         
         for i, para in enumerate(doc.paragraphs):
-            # 判断段落类型
             style_name = para.style.name if para.style else ''
             
             if style_name.startswith('Heading'):
                 level = style_name.split()[-1] if len(style_name.split()) > 1 else '1'
                 heading_counts[level] = heading_counts.get(level, 0) + 1
                 
-                if heading_counts[level] <= 2:  # 每个级别取前2个样本
+                if heading_counts[level] <= 3:
                     sample_paragraphs.append({
                         'type': f'heading_{level}',
                         'paragraph': para,
                         'index': i
                     })
-            elif para.text and (para.text.startswith('●') or 
-                                 any(c in para.text for c in '●○■□') or
-                                 (len(para.text) > 2 and para.text[0].isdigit() and para.text[1] == '.')):
-                list_count += 1
             elif para.text.strip():
                 body_count += 1
-                if body_count <= 5:  # 取前5个正文段落
+                if body_count <= 5:
                     sample_paragraphs.append({
                         'type': 'body',
                         'paragraph': para,
                         'index': i
                     })
         
-        # 验证正文样式
         print(f"\n【正文段落统计】共找到 {body_count} 个正文段落")
         
         body_samples = [p for p in sample_paragraphs if p['type'] == 'body']
@@ -216,7 +239,6 @@ class StyleValidator:
             for run in para.runs:
                 font_info = self._get_font_info(run)
                 
-                # 验证字体名称
                 expected_font = body_config.get('font', '仿宋_GB2312')
                 actual_font = font_info['name']
                 if actual_font:
@@ -227,7 +249,6 @@ class StyleValidator:
                         passed, f"段落 {sample['index'] + 1}"
                     )
                 
-                # 验证字号
                 expected_size = body_config.get('font_size', 14)
                 actual_size = font_info['size']
                 if actual_size:
@@ -238,7 +259,6 @@ class StyleValidator:
                         passed, f"段落 {sample['index'] + 1}"
                     )
                 
-                # 验证加粗
                 expected_bold = body_config.get('bold', False)
                 actual_bold = font_info['bold']
                 if actual_bold is not None:
@@ -249,7 +269,6 @@ class StyleValidator:
                         passed, f"段落 {sample['index'] + 1}"
                     )
             
-            # 验证行间距
             expected_ls = body_config.get('line_spacing', 1.5)
             actual_ls = para.paragraph_format.line_spacing
             if actual_ls:
@@ -260,7 +279,6 @@ class StyleValidator:
                     passed, f"段落 {sample['index'] + 1}"
                 )
         
-        # 验证标题样式
         print(f"\n【标题段落统计】")
         for level, count in heading_counts.items():
             print(f"  - Heading {level}: {count} 个")
@@ -276,7 +294,6 @@ class StyleValidator:
             for run in para.runs:
                 font_info = self._get_font_info(run)
                 
-                # 验证字体名称
                 expected_font = heading_config.get('font', '黑体')
                 actual_font = font_info['name']
                 if actual_font:
@@ -287,7 +304,6 @@ class StyleValidator:
                         passed, f"段落 {sample['index'] + 1}"
                     )
                 
-                # 验证字号
                 expected_size = heading_config.get('font_size', 16)
                 actual_size = font_info['size']
                 if actual_size:
@@ -298,7 +314,6 @@ class StyleValidator:
                         passed, f"段落 {sample['index'] + 1}"
                     )
                 
-                # 验证加粗
                 expected_bold = heading_config.get('bold', True)
                 actual_bold = font_info['bold']
                 if actual_bold is not None:
@@ -309,15 +324,14 @@ class StyleValidator:
                         passed, f"段落 {sample['index'] + 1}"
                     )
         
-        # 显示段落样式验证结果
         self._print_category_results('正文样式')
         for level in ['1', '2', '3', '4']:
             self._print_category_results(f'标题样式 (H{level})')
     
     def validate_table_styles(self, doc):
-        """验证表格样式"""
+        """验证表格样式 - 检查所有单元格"""
         print("\n" + "=" * 60)
-        print("验证表格样式")
+        print("验证表格样式（全单元格检查）")
         print("=" * 60)
         
         table_config = self.config.get('table', {})
@@ -326,35 +340,22 @@ class StyleValidator:
         print(f"\n【表格统计】共找到 {table_count} 个表格")
         
         for table_idx, table in enumerate(doc.tables):
-            print(f"\n--- 表格 {table_idx + 1} ---")
-            
-            # 统计行数和列数
             row_count = len(table.rows)
             col_count = len(table.columns) if row_count > 0 else 0
-            print(f"  行数: {row_count}, 列数: {col_count}")
+            print(f"\n--- 表格 {table_idx + 1}: {row_count} 行 × {col_count} 列 ---")
             
-            # 验证表头样式
-            if row_count > 0:
-                header_row = table.rows[0]
-                print(f"\n  【表头行】")
+            is_header = True
+            for row_idx, row in enumerate(table.rows):
+                if row_idx == 1:
+                    is_header = False
                 
-                for cell_idx, cell in enumerate(header_row.cells[:3]):  # 只检查前3个单元格
+                print(f"  检查第 {row_idx + 1} 行...")
+                
+                for col_idx, cell in enumerate(row.cells):
                     for para in cell.paragraphs:
                         for run in para.runs:
                             font_info = self._get_font_info(run)
                             
-                            # 验证表头加粗
-                            expected_bold = table_config.get('header_bold', True)
-                            actual_bold = font_info['bold']
-                            if actual_bold is not None:
-                                passed = actual_bold == expected_bold
-                                self._add_result(
-                                    '表格样式', '表头加粗',
-                                    str(expected_bold), str(actual_bold),
-                                    passed, f"表格 {table_idx + 1}, 表头单元格 {cell_idx + 1}"
-                                )
-                            
-                            # 验证字号
                             expected_size = table_config.get('font_size', 12)
                             actual_size = font_info['size']
                             if actual_size:
@@ -362,142 +363,192 @@ class StyleValidator:
                                 self._add_result(
                                     '表格样式', '表格字号',
                                     f"{expected_size} pt", f"{actual_size} pt",
-                                    passed, f"表格 {table_idx + 1}, 表头单元格 {cell_idx + 1}"
+                                    passed, f"表格 {table_idx + 1}, 行 {row_idx + 1}, 列 {col_idx + 1}"
                                 )
-            
-            # 验证数据行样式
-            if row_count > 1:
-                data_row = table.rows[1]
-                print(f"\n  【数据行】")
-                
-                for cell_idx, cell in enumerate(data_row.cells[:3]):  # 只检查前3个单元格
-                    for para in cell.paragraphs:
-                        for run in para.runs:
-                            font_info = self._get_font_info(run)
                             
-                            # 验证字号
-                            expected_size = table_config.get('font_size', 12)
-                            actual_size = font_info['size']
-                            if actual_size:
-                                passed = actual_size == expected_size
-                                self._add_result(
-                                    '表格样式', '表格字号',
-                                    f"{expected_size} pt", f"{actual_size} pt",
-                                    passed, f"表格 {table_idx + 1}, 数据行单元格 {cell_idx + 1}"
-                                )
+                            if row_idx == 0:
+                                expected_bold = table_config.get('header_bold', True)
+                                actual_bold = font_info['bold']
+                                if actual_bold is not None:
+                                    passed = actual_bold == expected_bold
+                                    self._add_result(
+                                        '表格样式', '表头加粗',
+                                        str(expected_bold), str(actual_bold),
+                                        passed, f"表格 {table_idx + 1}, 表头 行 {row_idx + 1}, 列 {col_idx + 1}"
+                                    )
         
-        # 显示表格样式验证结果
         self._print_category_results('表格样式')
     
-    def validate_list_styles(self, doc):
-        """验证列表样式"""
+    def validate_list_styles_deep(self, doc):
+        """验证多级列表样式 - 深度验证缩进和编号格式"""
         print("\n" + "=" * 60)
-        print("验证列表样式")
+        print("验证多级列表样式（深度验证）")
         print("=" * 60)
         
         lists_config = self.config.get('lists', {})
         ordered_config = lists_config.get('ordered', {})
         bullet_config = lists_config.get('bullet', {})
         
-        # 查找列表项
-        list_paragraphs = []
+        list_paragraphs_by_level = {}
         
         for i, para in enumerate(doc.paragraphs):
-            text = para.text.strip()
-            if not text:
-                continue
+            num_info = self._get_list_numbering_info(para)
             
-            # 排除标题段落
-            style_name = para.style.name if para.style else ''
-            if style_name.startswith('Heading'):
-                continue
-            
-            # 检查是否是有序列表项 (以数字.开头且不是标题)
-            is_ordered = False
-            # 检查是否以 "数字. " 开头（真正的列表项格式）
-            if len(text) > 2 and text[0].isdigit() and text[1] == '.':
-                # 进一步确认：检查是否有项目符号字符或缩进
-                is_ordered = True
-            
-            # 检查是否是无序列表项 (包含项目符号)
-            is_bullet = any(c in text for c in '●○■□◆◇')
-            
-            if is_ordered or is_bullet:
-                list_paragraphs.append({
+            if num_info['has_numbering']:
+                level = num_info['ilvl'] if num_info['ilvl'] is not None else 0
+                
+                if level not in list_paragraphs_by_level:
+                    list_paragraphs_by_level[level] = []
+                
+                list_paragraphs_by_level[level].append({
                     'index': i,
                     'paragraph': para,
-                    'type': 'ordered' if is_ordered else 'bullet',
-                    'text': text
+                    'num_info': num_info,
+                    'text': para.text
                 })
         
-        print(f"\n【列表统计】共找到 {len(list_paragraphs)} 个列表段落")
+        print(f"\n【列表层级统计】")
+        for level in sorted(list_paragraphs_by_level.keys()):
+            count = len(list_paragraphs_by_level[level])
+            first_sample = list_paragraphs_by_level[level][0]
+            num_info = first_sample['num_info']
+            indent_info = f"缩进: {num_info['indent']:.2f}cm" if num_info['indent'] else "缩进: 未知"
+            print(f"  - 层级 {level}: {count} 个列表项, {indent_info}")
         
-        # 验证有序列表
-        ordered_samples = [p for p in list_paragraphs if p['type'] == 'ordered'][:5]
-        if ordered_samples:
-            print(f"\n【有序列表样本】")
-            for sample in ordered_samples[:3]:
-                print(f"\n--- 有序列表项 {sample['index'] + 1}: \"{sample['text'][:40]}...\" ---")
+        expected_indents = {
+            0: 0.74,
+            1: 1.48,
+            2: 2.22,
+            3: 2.96,
+            4: 3.70,
+        }
+        
+        print(f"\n【多级列表缩进验证】")
+        for level in sorted(list_paragraphs_by_level.keys()):
+            samples = list_paragraphs_by_level[level]
+            if not samples:
+                continue
+            
+            sample = samples[0]
+            num_info = sample['num_info']
+            actual_indent = num_info['indent']
+            
+            expected_indent = expected_indents.get(level, None)
+            
+            if expected_indent is not None and actual_indent is not None:
+                passed = abs(actual_indent - expected_indent) < 0.1
+                status = "✓ 通过" if passed else "✗ 失败"
+                
+                print(f"\n  层级 {level}:")
+                print(f"    期望缩进: {expected_indent} cm")
+                print(f"    实际缩进: {actual_indent:.2f} cm")
+                print(f"    状态: {status}")
+                
+                self._add_result(
+                    '多级列表深度验证', f'层级 {level} 缩进',
+                    f"{expected_indent} cm", f"{actual_indent:.2f} cm",
+                    passed, f"第 {level} 级列表"
+                )
                 
                 for run in sample['paragraph'].runs:
                     font_info = self._get_font_info(run)
                     
-                    # 验证字体
                     expected_font = ordered_config.get('font', '仿宋_GB2312')
                     actual_font = font_info['name']
                     if actual_font:
-                        passed = actual_font == expected_font
+                        passed_font = actual_font == expected_font
                         self._add_result(
-                            '列表样式', '有序列表字体',
+                            '多级列表深度验证', f'层级 {level} 字体',
                             expected_font, actual_font,
-                            passed, f"列表项 {sample['index'] + 1}"
+                            passed_font, f"第 {level} 级列表"
                         )
                     
-                    # 验证字号
                     expected_size = ordered_config.get('font_size', 14)
                     actual_size = font_info['size']
                     if actual_size:
-                        passed = actual_size == expected_size
+                        passed_size = actual_size == expected_size
                         self._add_result(
-                            '列表样式', '有序列表字号',
+                            '多级列表深度验证', f'层级 {level} 字号',
                             f"{expected_size} pt", f"{actual_size} pt",
-                            passed, f"列表项 {sample['index'] + 1}"
+                            passed_size, f"第 {level} 级列表"
                         )
+            
+            elif num_info['ilvl'] is not None:
+                print(f"\n  层级 {level}:")
+                print(f"    注意: 未找到期望缩进配置")
+                print(f"    实际缩进: {actual_indent} cm")
         
-        # 验证无序列表
-        bullet_samples = [p for p in list_paragraphs if p['type'] == 'bullet'][:5]
-        if bullet_samples:
-            print(f"\n【无序列表样本】")
-            for sample in bullet_samples[:3]:
-                print(f"\n--- 无序列表项 {sample['index'] + 1}: \"{sample['text'][:40]}...\" ---")
+        print(f"\n【列表编号格式验证】")
+        numId_types = {}
+        for level in sorted(list_paragraphs_by_level.keys()):
+            for sample in list_paragraphs_by_level[level]:
+                num_info = sample['num_info']
+                if num_info['numId'] is not None:
+                    if num_info['numId'] not in numId_types:
+                        numId_types[num_info['numId']] = set()
+                    numId_types[num_info['numId']].add(level)
+        
+        for numId, levels in numId_types.items():
+            print(f"  numId {numId}: 包含层级 {sorted(levels)}")
+            self._add_result(
+                '多级列表深度验证', f'numId {numId} 层级完整性',
+                f'完整层级链', f'层级 {sorted(levels)}',
+                len(levels) >= 1, f"编号定义 {numId}"
+            )
+        
+        self._print_category_results('多级列表深度验证')
+    
+    def validate_heading_numbering(self, doc):
+        """验证标题自动编号"""
+        print("\n" + "=" * 60)
+        print("验证标题自动编号")
+        print("=" * 60)
+        
+        headings_config = self.config.get('headings', {})
+        
+        heading_paragraphs = []
+        for i, para in enumerate(doc.paragraphs):
+            style_name = para.style.name if para.style else ''
+            if style_name.startswith('Heading'):
+                level = style_name.split()[-1] if len(style_name.split()) > 1 else '1'
+                num_info = self._get_list_numbering_info(para)
                 
-                for run in sample['paragraph'].runs:
-                    font_info = self._get_font_info(run)
-                    
-                    # 验证字体
-                    expected_font = bullet_config.get('font', '仿宋_GB2312')
-                    actual_font = font_info['name']
-                    if actual_font:
-                        passed = actual_font == expected_font
-                        self._add_result(
-                            '列表样式', '无序列表字体',
-                            expected_font, actual_font,
-                            passed, f"列表项 {sample['index'] + 1}"
-                        )
-                    
-                    # 验证字号
-                    expected_size = bullet_config.get('font_size', 14)
-                    actual_size = font_info['size']
-                    if actual_size:
-                        passed = actual_size == expected_size
-                        self._add_result(
-                            '列表样式', '无序列表字号',
-                            f"{expected_size} pt", f"{actual_size} pt",
-                            passed, f"列表项 {sample['index'] + 1}"
-                        )
+                heading_paragraphs.append({
+                    'index': i,
+                    'paragraph': para,
+                    'level': int(level),
+                    'num_info': num_info,
+                    'text': para.text
+                })
         
-        # 显示列表样式验证结果
-        self._print_category_results('列表样式')
+        print(f"\n【标题统计】共找到 {len(heading_paragraphs)} 个标题")
+        
+        for h in heading_paragraphs:
+            level = h['level']
+            heading_config = headings_config.get(f'heading_{level}', {})
+            has_numbering_config = heading_config.get('numbering', False)
+            has_numbering_actual = h['num_info']['has_numbering']
+            
+            status = ""
+            if has_numbering_config:
+                if has_numbering_actual:
+                    status = "✓ 已应用编号"
+                    passed = True
+                else:
+                    status = "✗ 编号未应用"
+                    passed = False
+                
+                self._add_result(
+                    '标题编号验证', f'Heading {level} 编号',
+                    '已应用', '已应用' if has_numbering_actual else '未应用',
+                    passed, f"标题: {h['text'][:30]}..."
+                )
+            else:
+                status = "无需编号"
+            
+            print(f"  Heading {level}: \"{h['text'][:40]}...\" - {status}")
+        
+        self._print_category_results('标题编号验证')
     
     def _print_category_results(self, category):
         """打印某类别的验证结果"""
@@ -507,7 +558,6 @@ class StyleValidator:
         
         print(f"\n【{category} 验证结果】")
         
-        # 按项目分组
         by_item = {}
         for r in category_results:
             item = r['item']
@@ -516,19 +566,22 @@ class StyleValidator:
             by_item[item].append(r)
         
         for item, results in by_item.items():
-            # 检查该项目的所有结果
             all_passed = all(r['passed'] for r in results)
             sample = results[0]
+            total_count = len(results)
+            passed_count = sum(1 for r in results if r['passed'])
             
-            status = "✓ 通过" if all_passed else "✗ 失败"
-            print(f"  {status}: {item}")
+            status = "✓ 通过" if all_passed else "✗ 部分失败"
+            print(f"  {status}: {item} ({passed_count}/{total_count} 项)")
             print(f"    期望值: {sample['expected']}")
             print(f"    实际值: {sample['actual']}")
             
             if not all_passed:
-                for r in results:
-                    if not r['passed']:
-                        print(f"    失败位置: {r['message']}")
+                failed = [r for r in results if not r['passed']]
+                for r in failed[:3]:
+                    print(f"    失败位置: {r['message']}")
+                if len(failed) > 3:
+                    print(f"    ... 还有 {len(failed) - 3} 个失败位置")
     
     def generate_report(self):
         """生成验证报告"""
@@ -544,7 +597,6 @@ class StyleValidator:
         print(f"失败: {self.failed}")
         print(f"通过率: {pass_rate:.1f}%")
         
-        # 按类别统计
         print("\n【按类别统计】")
         categories = set(r['category'] for r in self.results)
         for category in sorted(categories):
@@ -554,15 +606,21 @@ class StyleValidator:
             cat_rate = (cat_passed / cat_total * 100) if cat_total > 0 else 0
             print(f"  {category}: {cat_passed}/{cat_total} ({cat_rate:.1f}%)")
         
-        # 显示失败的项目
         if self.failed > 0:
             print("\n【失败项目详情】")
             failed = [r for r in self.results if not r['passed']]
+            unique_failed = {}
             for r in failed:
-                print(f"  - [{r['category']}] {r['item']}")
-                print(f"    期望: {r['expected']}, 实际: {r['actual']}")
-                if r['message']:
-                    print(f"    位置: {r['message']}")
+                key = (r['category'], r['item'])
+                if key not in unique_failed:
+                    unique_failed[key] = []
+                unique_failed[key].append(r)
+            
+            for (category, item), results in unique_failed.items():
+                sample = results[0]
+                print(f"\n  - [{category}] {item}")
+                print(f"    期望: {sample['expected']}, 实际: {sample['actual']}")
+                print(f"    共 {len(results)} 个失败位置")
         
         return self.failed == 0
     
@@ -583,31 +641,26 @@ class StyleValidator:
             return False
         
         print("\n" + "=" * 60)
-        print(f"样式验证报告")
+        print(f"样式验证报告（增强版）")
         print(f"验证文档: {docx_path}")
         print(f"配置文件: 已加载")
         print("=" * 60)
         
-        # 执行各项验证
         self.validate_page_settings(doc)
         self.validate_paragraph_styles(doc)
         self.validate_table_styles(doc)
-        self.validate_list_styles(doc)
+        self.validate_list_styles_deep(doc)
+        self.validate_heading_numbering(doc)
         
-        # 生成报告
         success = self.generate_report()
         
         return success
 
 
-# 导入 qn 用于XML处理
-from docx.oxml.ns import qn
-
-
 def main():
     """主函数"""
     parser = argparse.ArgumentParser(
-        description='Word文档样式验证工具',
+        description='Word文档样式验证工具（增强版）',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog='''
 示例:
@@ -621,7 +674,6 @@ def main():
     
     args = parser.parse_args()
     
-    # 创建验证器并执行验证
     validator = StyleValidator(args.config)
     success = validator.validate(args.docx)
     

@@ -9,19 +9,12 @@ Markdown 转 Word 文档转换工具
 import argparse
 import os
 import re
-from collections import OrderedDict
 
-import markdown
 from docx import Document
-from docx.shared import (
-    Inches, Pt, Cm, Twips, RGBColor
-)
-from docx.enum.text import (
-    WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
-)
-from docx.enum.style import WD_STYLE_TYPE
+from docx.shared import Pt, Cm
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING
 from docx.enum.table import WD_TABLE_ALIGNMENT
-from docx.oxml.ns import qn, nsmap
+from docx.oxml.ns import qn
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.numbering import CT_Numbering
 import yaml
@@ -535,10 +528,7 @@ class MarkdownParser:
     """Markdown 解析器"""
     
     def __init__(self):
-        self.md = markdown.Markdown(
-            extensions=['tables', 'def_list', 'sane_lists'],
-            output_format='html'
-        )
+        pass
     
     def parse(self, md_text):
         """解析 Markdown 文本，返回结构化元素列表"""

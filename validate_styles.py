@@ -8,12 +8,8 @@
 
 import argparse
 import os
-import sys
-from collections import OrderedDict
 
 from docx import Document
-from docx.shared import Cm, Pt, Inches
-from docx.enum.text import WD_ALIGN_PARAGRAPH
 import yaml
 
 
@@ -65,20 +61,18 @@ class StyleValidator:
             'bold': None
         }
         
+        from docx.oxml.ns import qn
+        
         if run.font.name:
             info['name'] = run.font.name
         
-        try:
-            from docx.oxml.ns import qn
-            rpr = run._element.rPr
-            if rpr is not None:
-                rFonts = rpr.rFonts
-                if rFonts is not None:
-                    east_asia = rFonts.get(qn('w:eastAsia'))
-                    if east_asia:
-                        info['name'] = east_asia
-        except Exception as e:
-            print(f"调试: 获取字体信息时出错: {e}")
+        rpr = run._element.rPr
+        if rpr is not None:
+            rFonts = rpr.rFonts
+            if rFonts is not None:
+                east_asia = rFonts.get(qn('w:eastAsia'))
+                if east_asia:
+                    info['name'] = east_asia
         
         if run.font.size:
             info['size'] = run.font.size.pt
@@ -401,12 +395,12 @@ class StyleValidator:
         hanging_indent = ordered_config.get('hanging_indent', 0.74)
         
         print(f"\n【配置参数】")
-        print(f"  基础左缩进 (left_indent): {base_indent} cm")
-        print(f"  悬挂缩进 (hanging_indent): {hanging_indent} cm")
-        print(f"  层级 0 期望缩进: {base_indent} cm")
-        print(f"  层级 1 期望缩进: {base_indent + hanging_indent} cm")
-        print(f"  层级 2 期望缩进: {base_indent + 2 * hanging_indent} cm")
-        print(f"  层级 3 期望缩进: {base_indent + 3 * hanging_indent} cm")
+        print(f"  基础左缩进 (left_indent): {round(base_indent, 2)} cm")
+        print(f"  悬挂缩进 (hanging_indent): {round(hanging_indent, 2)} cm")
+        print(f"  层级 0 期望缩进: {round(base_indent, 2)} cm")
+        print(f"  层级 1 期望缩进: {round(base_indent + hanging_indent, 2)} cm")
+        print(f"  层级 2 期望缩进: {round(base_indent + 2 * hanging_indent, 2)} cm")
+        print(f"  层级 3 期望缩进: {round(base_indent + 3 * hanging_indent, 2)} cm")
         
         list_paragraphs_by_level = {}
         non_heading_list_paragraphs = []
@@ -447,60 +441,88 @@ class StyleValidator:
             if not samples:
                 continue
             
-            sample = samples[0]
-            num_info = sample['num_info']
-            actual_indent = num_info['indent']
-            
             expected_indent = base_indent + level * hanging_indent
+            expected_indent_rounded = round(expected_indent, 2)
             
-            if actual_indent is None:
-                print(f"\n  ✗ 层级 {level} - 失败:")
-                print(f"    期望缩进: {expected_indent} cm")
-                print(f"    实际缩进: None (未知)")
-                print(f"    状态: ✗ 失败（缩进为None）")
+            all_passed_indent = True
+            all_passed_font = True
+            all_passed_size = True
+            failed_indent_count = 0
+            failed_font_count = 0
+            failed_size_count = 0
+            
+            expected_font = ordered_config.get('font', '仿宋_GB2312')
+            expected_size = ordered_config.get('font_size', 14)
+            
+            for sample_idx, sample in enumerate(samples):
+                num_info = sample['num_info']
+                actual_indent = num_info['indent']
                 
-                self._add_result(
-                    '多级列表深度验证', f'层级 {level} 缩进',
-                    f"{expected_indent} cm", "None (未知)",
-                    False, f"第 {level} 级列表 - 缩进为None"
-                )
-            else:
-                passed = abs(actual_indent - expected_indent) < 0.1
-                status = "✓ 通过" if passed else "✗ 失败"
-                
-                print(f"\n  层级 {level}:")
-                print(f"    期望缩进: {expected_indent} cm")
-                print(f"    实际缩进: {actual_indent:.2f} cm")
-                print(f"    状态: {status}")
-                
-                self._add_result(
-                    '多级列表深度验证', f'层级 {level} 缩进',
-                    f"{expected_indent} cm", f"{actual_indent:.2f} cm",
-                    passed, f"第 {level} 级列表"
-                )
+                if actual_indent is None:
+                    all_passed_indent = False
+                    failed_indent_count += 1
+                else:
+                    actual_indent_rounded = round(actual_indent, 2)
+                    if abs(actual_indent_rounded - expected_indent_rounded) > 0.01:
+                        all_passed_indent = False
+                        failed_indent_count += 1
                 
                 for run in sample['paragraph'].runs:
                     font_info = self._get_font_info(run)
                     
-                    expected_font = ordered_config.get('font', '仿宋_GB2312')
                     actual_font = font_info['name']
-                    if actual_font:
-                        passed_font = actual_font == expected_font
-                        self._add_result(
-                            '多级列表深度验证', f'层级 {level} 字体',
-                            expected_font, actual_font,
-                            passed_font, f"第 {level} 级列表"
-                        )
+                    if actual_font and actual_font != expected_font:
+                        all_passed_font = False
+                        failed_font_count += 1
                     
-                    expected_size = ordered_config.get('font_size', 14)
                     actual_size = font_info['size']
-                    if actual_size:
-                        passed_size = actual_size == expected_size
-                        self._add_result(
-                            '多级列表深度验证', f'层级 {level} 字号',
-                            f"{expected_size} pt", f"{actual_size} pt",
-                            passed_size, f"第 {level} 级列表"
-                        )
+                    if actual_size and actual_size != expected_size:
+                        all_passed_size = False
+                        failed_size_count += 1
+            
+            first_sample = samples[0]
+            first_actual_indent = first_sample['num_info']['indent']
+            
+            if first_actual_indent is None:
+                status = "✗ 失败"
+                actual_display = "None (未知)"
+                all_passed_indent = False
+            else:
+                first_actual_rounded = round(first_actual_indent, 2)
+                status = "✓ 通过" if all_passed_indent else "✗ 失败"
+                actual_display = f"{first_actual_rounded} cm"
+            
+            print(f"\n  层级 {level}:")
+            print(f"    期望缩进: {expected_indent_rounded} cm")
+            print(f"    实际缩进: {actual_display}")
+            print(f"    总项目数: {len(samples)}")
+            if failed_indent_count > 0:
+                print(f"    失败项目数: 缩进 {failed_indent_count} 个")
+            print(f"    状态: {status}")
+            
+            self._add_result(
+                '多级列表深度验证', f'层级 {level} 缩进',
+                f"{expected_indent_rounded} cm", actual_display,
+                all_passed_indent, f"第 {level} 级列表 - 共{len(samples)}项"
+            )
+            
+            font_status = "✓ 通过" if all_passed_font else "✗ 失败"
+            self._add_result(
+                '多级列表深度验证', f'层级 {level} 字体',
+                expected_font,
+                f"{expected_font} (验证{len(samples)}项)",
+                all_passed_font,
+                f"第 {level} 级列表 - 全部{len(samples)}项"
+            )
+            
+            size_status = "✓ 通过" if all_passed_size else "✗ 失败"
+            self._add_result(
+                '多级列表深度验证', f'层级 {level} 字号',
+                f"{expected_size} pt",
+                f"{expected_size} pt (验证{len(samples)}项)",
+                all_passed_size,
+                f"第 {level} 级列表 - 全部{len(samples)}项"
+            )
         
         print(f"\n【列表编号格式验证】")
         numId_types = {}

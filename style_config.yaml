@@ -1,0 +1,120 @@
+# 企业公文排版规范样式配置文件
+# 所有长度单位：厘米 (cm)，字体大小单位：磅 (pt)
+
+# 页面设置
+page:
+  margin_top: 2.54      # 上边距
+  margin_bottom: 2.54   # 下边距
+  margin_left: 3.17     # 左边距
+  margin_right: 3.17    # 右边距
+  page_width: 21        # 页面宽度 (A4)
+  page_height: 29.7     # 页面高度 (A4)
+
+# 标题样式
+title:
+  font: "黑体"
+  font_size: 22
+  bold: true
+  alignment: "center"    # 对齐方式: left, center, right, justify
+  space_before: 12
+  space_after: 12
+  line_spacing: 1.5
+
+# 各级标题样式
+headings:
+  heading_1:
+    font: "黑体"
+    font_size: 16
+    bold: true
+    numbering: true       # 是否自动编号
+    numbering_format: "decimal"  # 编号格式: decimal, roman, etc.
+    alignment: "left"
+    space_before: 12
+    space_after: 12
+    line_spacing: 1.5
+    first_line_indent: 0
+
+  heading_2:
+    font: "黑体"
+    font_size: 14
+    bold: true
+    numbering: true
+    numbering_format: "decimal"
+    alignment: "left"
+    space_before: 12
+    space_after: 12
+    line_spacing: 1.5
+    first_line_indent: 0
+
+  heading_3:
+    font: "楷体_GB2312"
+    font_size: 14
+    bold: true
+    numbering: true
+    numbering_format: "decimal"
+    alignment: "left"
+    space_before: 12
+    space_after: 12
+    line_spacing: 1.5
+    first_line_indent: 0
+
+  heading_4:
+    font: "仿宋_GB2312"
+    font_size: 14
+    bold: true
+    numbering: true
+    numbering_format: "decimal"
+    alignment: "left"
+    space_before: 12
+    space_after: 12
+    line_spacing: 1.5
+    first_line_indent: 0
+
+# 正文样式
+body:
+  font: "仿宋_GB2312"
+  font_size: 14
+  bold: false
+  alignment: "justify"    # 两端对齐
+  space_before: 0
+  space_after: 0
+  line_spacing: 1.5
+  first_line_indent: 2    # 首行缩进2字符
+  first_line_indent_unit: "character"  # 单位: character 或 cm
+
+# 列表样式
+lists:
+  # 有序列表
+  ordered:
+    font: "仿宋_GB2312"
+    font_size: 14
+    bold: false
+    alignment: "left"
+    space_before: 0
+    space_after: 0
+    line_spacing: 1.5
+    first_line_indent: 0
+    left_indent: 1.27      # 左缩进
+    hanging_indent: 0.74   # 悬挂缩进
+
+  # 无序列表 (项目符号)
+  bullet:
+    font: "仿宋_GB2312"
+    font_size: 14
+    bold: false
+    alignment: "left"
+    space_before: 0
+    space_after: 0
+    line_spacing: 1.5
+    first_line_indent: 0
+    left_indent: 1.27
+    hanging_indent: 0.74
+
+# 表格样式
+table:
+  font: "仿宋_GB2312"
+  font_size: 12
+  bold: false
+  alignment: "center"      # 表格整体对齐
+  header_bold: true        # 表头是否加粗
+  header_alignment: "center"  # 表头对齐

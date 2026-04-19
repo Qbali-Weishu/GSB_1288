@@ -69,16 +69,16 @@ class StyleValidator:
             info['name'] = run.font.name
         
         try:
+            from docx.oxml.ns import qn
             rpr = run._element.rPr
             if rpr is not None:
                 rFonts = rpr.rFonts
                 if rFonts is not None:
-                    from docx.oxml.ns import qn
                     east_asia = rFonts.get(qn('w:eastAsia'))
                     if east_asia:
                         info['name'] = east_asia
-        except:
-            pass
+        except Exception as e:
+            print(f"调试: 获取字体信息时出错: {e}")
         
         if run.font.size:
             info['size'] = run.font.size.pt
@@ -89,6 +89,8 @@ class StyleValidator:
     
     def _get_list_numbering_info(self, paragraph):
         """获取列表编号信息（从XML解析）"""
+        from docx.oxml.ns import qn
+        
         info = {
             'has_numbering': False,
             'numId': None,
@@ -97,36 +99,42 @@ class StyleValidator:
             'hanging': None
         }
         
-        try:
-            from docx.oxml.ns import qn
-            
-            pPr = paragraph._element.pPr
-            if pPr is not None:
-                numPr = pPr.find(qn('w:numPr'))
-                if numPr is not None:
-                    info['has_numbering'] = True
-                    
-                    ilvl = numPr.find(qn('w:ilvl'))
-                    if ilvl is not None:
-                        info['ilvl'] = int(ilvl.get(qn('w:val')))
-                    
-                    numId = numPr.find(qn('w:numId'))
-                    if numId is not None:
-                        info['numId'] = int(numId.get(qn('w:val')))
+        pPr = paragraph._element.pPr
+        if pPr is not None:
+            numPr = pPr.find(qn('w:numPr'))
+            if numPr is not None:
+                info['has_numbering'] = True
                 
-                ind = pPr.find(qn('w:ind'))
-                if ind is not None:
-                    left = ind.get(qn('w:left'))
-                    if left is not None:
-                        info['indent'] = int(left) / 1440.0 * 2.54
-                    
-                    hanging = ind.get(qn('w:hanging'))
-                    if hanging is not None:
-                        info['hanging'] = int(hanging) / 1440.0 * 2.54
-        except Exception as e:
-            pass
+                ilvl = numPr.find(qn('w:ilvl'))
+                if ilvl is not None:
+                    info['ilvl'] = int(ilvl.get(qn('w:val')))
+                
+                numId = numPr.find(qn('w:numId'))
+                if numId is not None:
+                    info['numId'] = int(numId.get(qn('w:val')))
+            
+            ind = pPr.find(qn('w:ind'))
+            if ind is not None:
+                left = ind.get(qn('w:left'))
+                if left is not None:
+                    info['indent'] = int(left) / 1440.0 * 2.54
+                
+                hanging = ind.get(qn('w:hanging'))
+                if hanging is not None:
+                    info['hanging'] = int(hanging) / 1440.0 * 2.54
         
         return info
+    
+    def _get_expected_indent_for_level(self, list_type, level):
+        """从配置文件获取期望的缩进值"""
+        lists_config = self.config.get('lists', {})
+        list_config = lists_config.get(list_type, {})
+        
+        base_indent = list_config.get('left_indent', 1.27)
+        hanging_indent = list_config.get('hanging_indent', 0.74)
+        
+        expected_indent = base_indent + level * hanging_indent
+        return expected_indent, hanging_indent
     
     def validate_page_settings(self, doc):
         """验证页面设置"""
@@ -389,9 +397,25 @@ class StyleValidator:
         ordered_config = lists_config.get('ordered', {})
         bullet_config = lists_config.get('bullet', {})
         
+        base_indent = ordered_config.get('left_indent', 1.27)
+        hanging_indent = ordered_config.get('hanging_indent', 0.74)
+        
+        print(f"\n【配置参数】")
+        print(f"  基础左缩进 (left_indent): {base_indent} cm")
+        print(f"  悬挂缩进 (hanging_indent): {hanging_indent} cm")
+        print(f"  层级 0 期望缩进: {base_indent} cm")
+        print(f"  层级 1 期望缩进: {base_indent + hanging_indent} cm")
+        print(f"  层级 2 期望缩进: {base_indent + 2 * hanging_indent} cm")
+        print(f"  层级 3 期望缩进: {base_indent + 3 * hanging_indent} cm")
+        
         list_paragraphs_by_level = {}
+        non_heading_list_paragraphs = []
         
         for i, para in enumerate(doc.paragraphs):
+            style_name = para.style.name if para.style else ''
+            if style_name.startswith('Heading'):
+                continue
+            
             num_info = self._get_list_numbering_info(para)
             
             if num_info['has_numbering']:
@@ -400,28 +424,22 @@ class StyleValidator:
                 if level not in list_paragraphs_by_level:
                     list_paragraphs_by_level[level] = []
                 
-                list_paragraphs_by_level[level].append({
+                item = {
                     'index': i,
                     'paragraph': para,
                     'num_info': num_info,
                     'text': para.text
-                })
+                }
+                list_paragraphs_by_level[level].append(item)
+                non_heading_list_paragraphs.append(item)
         
         print(f"\n【列表层级统计】")
         for level in sorted(list_paragraphs_by_level.keys()):
             count = len(list_paragraphs_by_level[level])
             first_sample = list_paragraphs_by_level[level][0]
             num_info = first_sample['num_info']
-            indent_info = f"缩进: {num_info['indent']:.2f}cm" if num_info['indent'] else "缩进: 未知"
+            indent_info = f"缩进: {num_info['indent']:.2f}cm" if num_info['indent'] else "缩进: 未知(None)"
             print(f"  - 层级 {level}: {count} 个列表项, {indent_info}")
-        
-        expected_indents = {
-            0: 0.74,
-            1: 1.48,
-            2: 2.22,
-            3: 2.96,
-            4: 3.70,
-        }
         
         print(f"\n【多级列表缩进验证】")
         for level in sorted(list_paragraphs_by_level.keys()):
@@ -433,9 +451,20 @@ class StyleValidator:
             num_info = sample['num_info']
             actual_indent = num_info['indent']
             
-            expected_indent = expected_indents.get(level, None)
+            expected_indent = base_indent + level * hanging_indent
             
-            if expected_indent is not None and actual_indent is not None:
+            if actual_indent is None:
+                print(f"\n  ✗ 层级 {level} - 失败:")
+                print(f"    期望缩进: {expected_indent} cm")
+                print(f"    实际缩进: None (未知)")
+                print(f"    状态: ✗ 失败（缩进为None）")
+                
+                self._add_result(
+                    '多级列表深度验证', f'层级 {level} 缩进',
+                    f"{expected_indent} cm", "None (未知)",
+                    False, f"第 {level} 级列表 - 缩进为None"
+                )
+            else:
                 passed = abs(actual_indent - expected_indent) < 0.1
                 status = "✓ 通过" if passed else "✗ 失败"
                 
@@ -472,11 +501,6 @@ class StyleValidator:
                             f"{expected_size} pt", f"{actual_size} pt",
                             passed_size, f"第 {level} 级列表"
                         )
-            
-            elif num_info['ilvl'] is not None:
-                print(f"\n  层级 {level}:")
-                print(f"    注意: 未找到期望缩进配置")
-                print(f"    实际缩进: {actual_indent} cm")
         
         print(f"\n【列表编号格式验证】")
         numId_types = {}

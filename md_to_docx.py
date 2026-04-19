@@ -91,8 +91,9 @@ class StyleUtils:
 class NumberingManager:
     """Word编号管理器 - 实现真正的多级列表编号"""
     
-    def __init__(self, doc):
+    def __init__(self, doc, style_config):
         self.doc = doc
+        self.style_config = style_config
         self.numbering_part = None
         self._init_numbering_part()
         
@@ -110,7 +111,8 @@ class NumberingManager:
             self.numbering_part = self.doc.part.numbering_part
             if not hasattr(self.numbering_part, '_element') or self.numbering_part._element is None:
                 self.numbering_part._element = CT_Numbering.new()
-        except:
+        except Exception as e:
+            print(f"警告: 初始化numbering部件时使用备用方案: {e}")
             from docx.opc.constants import RELATIONSHIP_TYPE as RT
             from docx.opc.part import PartFactory
             
@@ -133,7 +135,7 @@ class NumberingManager:
                     max_id = num.numId
         return max_id + 1
     
-    def _create_abstract_num(self, levels_config):
+    def _create_abstract_num(self, levels_config, font_name=None, font_size=None):
         """创建抽象编号定义"""
         abstractNumId = self._get_next_abstract_num_id()
         
@@ -152,6 +154,17 @@ class NumberingManager:
             if num_fmt == 'bullet':
                 lvl_text = '●'
             
+            font_xml = ''
+            if font_name or font_size:
+                font_xml_parts = []
+                if font_name:
+                    font_xml_parts.append(f'<w:rFonts w:ascii="{font_name}" w:eastAsia="{font_name}" w:hAnsi="{font_name}"/>')
+                if font_size:
+                    font_xml_parts.append(f'<w:sz w:val="{int(font_size * 2)}"/>')
+                    font_xml_parts.append(f'<w:szCs w:val="{int(font_size * 2)}"/>')
+                if font_xml_parts:
+                    font_xml = '<w:rPr>' + ''.join(font_xml_parts) + '</w:rPr>'
+            
             level_xml = f'''
   <w:lvl w:ilvl="{level}">
     <w:start w:val="{start}"/>
@@ -161,8 +174,10 @@ class NumberingManager:
     <w:pPr>
       <w:ind w:left="{int(Cm(indent).twips)}" w:hanging="{int(Cm(hanging).twips)}"/>
     </w:pPr>
-  </w:lvl>
 '''
+            if font_xml:
+                level_xml += f'    {font_xml}\n'
+            level_xml += '  </w:lvl>\n'
             abstract_num_xml += level_xml
         
         abstract_num_xml += '</w:abstractNum>'
@@ -196,51 +211,100 @@ class NumberingManager:
         return numId
     
     def _create_ordered_numbering(self):
-        """创建有序列表多级编号"""
-        levels = [
-            {'numFmt': 'decimal', 'lvlText': '%1.', 'indent': 0.74, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '%1.%2.', 'indent': 1.48, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '%1.%2.%3.', 'indent': 2.22, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '%1.%2.%3.%4.', 'indent': 2.96, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '(%5)', 'indent': 3.7, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '(%6)', 'indent': 4.44, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '%7.', 'indent': 5.18, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '%8.', 'indent': 5.92, 'hanging': 0.74},
-            {'numFmt': 'decimal', 'lvlText': '%9.', 'indent': 6.66, 'hanging': 0.74},
-        ]
+        """创建有序列表多级编号 - 从配置文件读取缩进"""
+        list_config = self.style_config.get('lists', 'ordered', default={})
+        base_indent = list_config.get('left_indent', 1.27)
+        hanging_indent = list_config.get('hanging_indent', 0.74)
+        font_name = list_config.get('font', '仿宋_GB2312')
+        font_size = list_config.get('font_size', 14)
         
-        abstractNumId = self._create_abstract_num(levels)
+        def build_lvl_text(level_idx):
+            parts = [f'%{i + 1}' for i in range(level_idx + 1)]
+            return '.'.join(parts) + '.'
+        
+        levels = []
+        for level_idx in range(9):
+            level_indent = base_indent + level_idx * hanging_indent
+            lvl_text = build_lvl_text(level_idx)
+            
+            levels.append({
+                'numFmt': 'decimal',
+                'lvlText': lvl_text,
+                'indent': level_indent,
+                'hanging': hanging_indent
+            })
+        
+        abstractNumId = self._create_abstract_num(levels, font_name, font_size)
         self.ordered_num_id = self._create_num(abstractNumId)
+        
+        self._list_indents = {
+            'ordered': base_indent,
+            'ordered_hanging': hanging_indent,
+            'bullet': base_indent,
+            'bullet_hanging': hanging_indent,
+        }
     
     def _create_bullet_numbering(self):
-        """创建无序列表多级编号"""
-        levels = [
-            {'numFmt': 'bullet', 'lvlText': '●', 'indent': 0.74, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '○', 'indent': 1.48, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '■', 'indent': 2.22, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '□', 'indent': 2.96, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '◆', 'indent': 3.7, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '◇', 'indent': 4.44, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '●', 'indent': 5.18, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '○', 'indent': 5.92, 'hanging': 0.74},
-            {'numFmt': 'bullet', 'lvlText': '■', 'indent': 6.66, 'hanging': 0.74},
-        ]
+        """创建无序列表多级编号 - 从配置文件读取缩进"""
+        list_config = self.style_config.get('lists', 'bullet', default={})
+        base_indent = list_config.get('left_indent', 1.27)
+        hanging_indent = list_config.get('hanging_indent', 0.74)
+        font_name = list_config.get('font', '仿宋_GB2312')
+        font_size = list_config.get('font_size', 14)
         
-        abstractNumId = self._create_abstract_num(levels)
+        bullet_symbols = ['●', '○', '■', '□', '◆', '◇', '●', '○', '■']
+        
+        levels = []
+        for level_idx in range(9):
+            level_indent = base_indent + level_idx * hanging_indent
+            symbol = bullet_symbols[level_idx % len(bullet_symbols)]
+            
+            levels.append({
+                'numFmt': 'bullet',
+                'lvlText': symbol,
+                'indent': level_indent,
+                'hanging': hanging_indent
+            })
+        
+        abstractNumId = self._create_abstract_num(levels, font_name, font_size)
         self.bullet_num_id = self._create_num(abstractNumId)
     
     def _create_heading_numbering(self):
-        """创建标题自动编号"""
-        levels = [
-            {'numFmt': 'decimal', 'lvlText': '第%1章', 'indent': 0, 'hanging': 0},
-            {'numFmt': 'decimal', 'lvlText': '%1.%2', 'indent': 0, 'hanging': 0},
-            {'numFmt': 'decimal', 'lvlText': '%1.%2.%3', 'indent': 0, 'hanging': 0},
-            {'numFmt': 'decimal', 'lvlText': '(%4)', 'indent': 0, 'hanging': 0},
-            {'numFmt': 'decimal', 'lvlText': '%5', 'indent': 0, 'hanging': 0},
-        ]
+        """创建标题自动编号 - 从配置文件读取格式"""
+        levels = []
         
-        abstractNumId = self._create_abstract_num(levels)
+        for level_idx in range(5):
+            heading_level = level_idx + 1
+            heading_config = self.style_config.get('headings', f'heading_{heading_level}', default={})
+            
+            numbering_format = heading_config.get('numbering_format', 'decimal')
+            font_name = heading_config.get('font', '黑体')
+            font_size = heading_config.get('font_size', 16)
+            
+            def build_lvl_text(lvl):
+                if lvl == 0:
+                    return '%1.'
+                parts = [f'%{i + 1}' for i in range(lvl + 1)]
+                return '.'.join(parts)
+            
+            lvl_text = build_lvl_text(level_idx)
+            
+            levels.append({
+                'numFmt': numbering_format,
+                'lvlText': lvl_text,
+                'indent': 0,
+                'hanging': 0
+            })
+        
+        abstractNumId = self._create_abstract_num(levels, font_name, font_size)
         self.heading_num_id = self._create_num(abstractNumId)
+    
+    def get_list_indent_for_level(self, list_type, level):
+        """根据列表类型和层级获取缩进值（从配置计算）"""
+        list_config = self.style_config.get('lists', list_type, default={})
+        base_indent = list_config.get('left_indent', 1.27)
+        hanging_indent = list_config.get('hanging_indent', 0.74)
+        return base_indent + level * hanging_indent, hanging_indent
     
     def apply_list_numbering(self, paragraph, list_type, level):
         """应用列表编号到段落"""
@@ -271,16 +335,7 @@ class NumberingManager:
             numPr.append(numId)
         numId.set(qn('w:val'), str(num_id))
         
-        # 同时设置段落缩进（与numbering定义一致）
-        indents = {
-            0: 0.74,
-            1: 1.48,
-            2: 2.22,
-            3: 2.96,
-            4: 3.70,
-        }
-        indent = indents.get(level, 0.74 + level * 0.74)
-        hanging = 0.74
+        indent, hanging = self.get_list_indent_for_level(list_type, level)
         
         ind = pPr.find(qn('w:ind'))
         if ind is None:
@@ -593,11 +648,29 @@ class MarkdownParser:
         return indent // 4
     
     def _is_table_separator(self, line):
-        """检查是否是表格分隔行"""
+        """检查是否是表格分隔行 - 严谨判断"""
         stripped = line.strip()
         if not stripped:
             return False
-        return all(c in '|:- ' for c in stripped) and '-' in stripped
+        
+        if '|' not in stripped:
+            return False
+        
+        cells = [c.strip() for c in stripped.strip('|').split('|')]
+        
+        if not cells:
+            return False
+        
+        valid_cell_count = 0
+        for cell in cells:
+            if not cell:
+                continue
+            if re.match(r'^:?-+:?$', cell) and '-' in cell:
+                valid_cell_count += 1
+            else:
+                return False
+        
+        return valid_cell_count >= 1
 
 
 class DocxGenerator:
@@ -607,7 +680,7 @@ class DocxGenerator:
         self.config = style_config
         self.doc = Document()
         self._setup_page()
-        self.numbering_manager = NumberingManager(self.doc)
+        self.numbering_manager = NumberingManager(self.doc, self.config)
         
         self.heading_counters = {}
     
@@ -695,18 +768,11 @@ class DocxGenerator:
         
         StyleUtils.set_run_font(run, font_name, font_size, bold)
         
-        indents = {
-            0: 0.74,
-            1: 1.48,
-            2: 2.22,
-            3: 2.96,
-            4: 3.70,
-        }
-        correct_indent = indents.get(level, 0.74 + level * 0.74)
+        correct_indent, hanging_indent = self.numbering_manager.get_list_indent_for_level(list_type, level)
         
         modified_config = list_config.copy()
         modified_config['left_indent'] = correct_indent
-        modified_config['hanging_indent'] = 0.74
+        modified_config['hanging_indent'] = hanging_indent
         
         StyleUtils.set_paragraph_format(paragraph, modified_config)
         
